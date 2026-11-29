@@ -25,7 +25,7 @@ func rejectIncompleteKey(w http.ResponseWriter, r *http.Request, client *maasapi
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
 	defer cancel()
 	status, err := client.RevokeUserAPIKey(cleanup, key.ID, username, group)
-	if err != nil || (status != http.StatusNotFound && (status < 200 || status >= 300)) {
+	if err != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
 		slog.Error("unusable key compensation failed; operator reconciliation required", "user", username, "key_id", key.ID, "status", status, "error", err)
 		http.Error(w, "key creation failed; operator reconciliation required", http.StatusServiceUnavailable)
 		return true

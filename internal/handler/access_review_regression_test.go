@@ -13,7 +13,7 @@ import (
 	"github.com/redhat-et/pricetag-metering/internal/storage"
 )
 
-func TestTrackedRevocationRejectsRedirects(t *testing.T) {
+func TestTrackedRevocationRequiresConfirmation(t *testing.T) {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		t.Skip("DATABASE_URL required")
@@ -23,26 +23,54 @@ func TestTrackedRevocationRejectsRedirects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	status := http.StatusFound
+	var (
+		revokeStatus, lookupStatus int
+		lookupBody                 string
+		lookups                    int
+	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Location", "/login")
-		w.WriteHeader(status)
+		if r.Header.Get("X-MaaS-Username") != "member" || r.Header.Get("X-MaaS-Group") != `["users"]` || r.Header.Get("X-MaaS-Tenant") != "test-tenant" {
+			t.Error("request must present the tracked key owner's scope")
+		}
+		switch r.Method {
+		case http.MethodDelete:
+			if revokeStatus == http.StatusFound {
+				w.Header().Set("Location", "/login")
+			}
+			w.WriteHeader(revokeStatus)
+		case http.MethodGet:
+			if r.URL.Path == "/login" {
+				t.Error("exact-key request followed a redirect")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			lookups++
+			if r.URL.Path != "/v1/api-keys/tracked" {
+				t.Errorf("lookup path = %s", r.URL.Path)
+			}
+			w.Header().Set("Location", "/login")
+			w.WriteHeader(lookupStatus)
+			_, _ = w.Write([]byte(lookupBody))
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
 	}))
 	defer upstream.Close()
-	client, err := maasapi.NewClientWithOptions(upstream.URL, "", maasapi.ClientOptions{})
+	client, err := maasapi.NewClientWithOptions(upstream.URL, "test-tenant", maasapi.ClientOptions{FollowRedirects: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := NewPartnerUsersHandler(store, client, "users")
-	for _, code := range []int{200, 204, 301, 302, 307, 404, 500} {
+	for _, code := range []int{200, 204, 301, 302, 307, 500} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
-			status = code
+			revokeStatus = code
 			id := fmt.Sprint(code)
 			if err := store.RecordPartnerUserKey(t.Context(), "test", user.UserID, id, "member", "test"); err != nil {
 				t.Fatal(err)
 			}
 			err := h.revokeTracked(httptest.NewRequest("DELETE", "/", nil), user.UserID, storage.PartnerUserKey{KeyID: id, Username: "member"})
-			success := (code >= 200 && code < 300) || code == 404
+			success := code >= 200 && code < 300
 			if (err == nil) != success {
 				t.Fatalf("status %d: err=%v", code, err)
 			}
@@ -55,6 +83,47 @@ func TestTrackedRevocationRejectsRedirects(t *testing.T) {
 					t.Fatalf("wrong stored revocation state: %+v", key)
 				}
 			}
+		})
+	}
+	const id = "tracked"
+	if err := store.RecordPartnerUserKey(t.Context(), "test", user.UserID, id, "member", "test"); err != nil {
+		t.Fatal(err)
+	}
+	revokeStatus = http.StatusNotFound
+	const revoked = `{"id":"tracked","username":"member","tenant":"test-tenant","status":"revoked"}`
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		confirmed  bool
+	}{
+		{"inconclusive absence", "", 404, false},
+		{"still active", strings.Replace(revoked, "revoked", "active", 1), 200, false},
+		{"wrong owner", strings.Replace(revoked, "member", "other", 1), 200, false},
+		{"wrong id", strings.Replace(revoked, "tracked", "other", 1), 200, false},
+		{"wrong tenant", strings.Replace(revoked, "test-tenant", "other", 1), 200, false},
+		{"malformed", "invalid JSON", 200, false},
+		{"redirect", revoked, 302, false},
+		{"confirmed already revoked", revoked, 200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookupStatus, lookupBody, lookups = tc.status, tc.body, 0
+			err := h.revokeTracked(httptest.NewRequest("DELETE", "/", nil), user.UserID, storage.PartnerUserKey{KeyID: id, Username: "member"})
+			if (err == nil) != tc.confirmed || lookups != 1 {
+				t.Errorf("err=%v, exact-key lookups=%d", err, lookups)
+			}
+			keys, err := store.ListPartnerUserKeys(t.Context(), user.UserID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range keys {
+				if key.KeyID == id {
+					if (key.RevokedAt != nil) != tc.confirmed {
+						t.Fatalf("wrong stored revocation state: %+v", key)
+					}
+					return
+				}
+			}
+			t.Fatal("tracked key missing")
 		})
 	}
 }

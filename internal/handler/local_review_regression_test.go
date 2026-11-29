@@ -20,7 +20,7 @@ func TestIncompleteKeyCreateCompensation(t *testing.T) {
 	}{
 		{"missing id", "", "", 204, 503, 0},
 		{"missing secret", "key-id", "", 204, 502, 1},
-		{"already gone", "key-id", "", 404, 502, 1},
+		{"ambiguous not found", "key-id", "", 404, 503, 1},
 		{"cleanup failed", "key-id", "", 500, 503, 1},
 		{"complete", "key-id", "fixture-secret", 204, 200, 0},
 	} {
@@ -42,6 +42,9 @@ func TestIncompleteKeyCreateCompensation(t *testing.T) {
 			rejected := rejectIncompleteKey(w, httptest.NewRequest("POST", "/", nil), client, &maasapi.APIKeyResponse{ID: tc.id, Key: tc.secret}, "alice", "users")
 			if rejected != (tc.wantStatus != 200) || w.Code != tc.wantStatus || calls != tc.wantCalls {
 				t.Fatalf("rejected=%v status=%d calls=%d", rejected, w.Code, calls)
+			}
+			if tc.revokeStatus == http.StatusNotFound && !strings.Contains(w.Body.String(), "operator reconciliation required") {
+				t.Fatalf("uncertain compensation did not request reconciliation: %s", w.Body.String())
 			}
 		})
 	}

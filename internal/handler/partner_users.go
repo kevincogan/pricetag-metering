@@ -647,14 +647,23 @@ func (h *PartnerUsersHandler) handleKeyRevoke(w http.ResponseWriter, r *http.Req
 	writeJSON(w, map[string]any{"user_id": user.UserID, "key_id": keyID, "status": "revoked"})
 }
 
-// revokeTracked revokes one tracked key in MaaS as its owner and records the
-// outcome. A MaaS 404 means the key is already gone and is treated as done.
+// revokeTracked records revocation only after MaaS confirms the exact key.
 func (h *PartnerUsersHandler) revokeTracked(r *http.Request, userID string, key storage.PartnerUserKey) error {
 	status, err := h.maas.RevokeUserAPIKey(r.Context(), key.KeyID, key.Username, h.keyGroup)
 	if err != nil {
 		return err
 	}
-	if status != http.StatusNotFound && (status < http.StatusOK || status >= http.StatusMultipleChoices) {
+	if status == http.StatusNotFound {
+		// MaaS also returns 404 for authorization failures. An exact read can
+		// confirm an already-revoked key when retrying after a partial failure.
+		revoked, err := h.maas.IsUserAPIKeyRevoked(r.Context(), key.KeyID, key.Username, h.keyGroup)
+		if err != nil {
+			return err
+		}
+		if !revoked {
+			return fmt.Errorf("maas-api revoke status %d; key revocation remains unconfirmed", status)
+		}
+	} else if status < http.StatusOK || status >= http.StatusMultipleChoices {
 		return fmt.Errorf("maas-api revoke status %d", status)
 	}
 	return h.store.MarkPartnerUserKeyRevoked(r.Context(), partnerActor(r), userID, key.KeyID)

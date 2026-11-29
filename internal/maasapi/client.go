@@ -358,12 +358,56 @@ func (c *Client) RevokeUserAPIKey(ctx context.Context, keyID, username, group st
 	req.Header.Set("X-MaaS-Username", username)
 	req.Header.Set("X-MaaS-Group", string(groupJSON))
 	req.Header.Set("X-MaaS-Tenant", c.tenant)
-	resp, err := c.client.Do(req)
+	resp, err := c.doExactKeyRequest(req)
 	if err != nil {
 		return 0, fmt.Errorf("maas-api key revoke request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	return resp.StatusCode, nil
+}
+
+// IsUserAPIKeyRevoked verifies the state of an exact key using its owner's scope.
+func (c *Client) IsUserAPIKeyRevoked(ctx context.Context, keyID, username, group string) (bool, error) {
+	username = strings.TrimSpace(username)
+	keyID = strings.TrimSpace(keyID)
+	if username == "" || group == "" || keyID == "" || strings.TrimSpace(c.tenant) == "" {
+		return false, fmt.Errorf("maas-api key lookup requires a key id, username, group, and tenant")
+	}
+	groupJSON, err := json.Marshal([]string{group})
+	if err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/api-keys/"+url.PathEscape(keyID), nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("X-MaaS-Username", username)
+	req.Header.Set("X-MaaS-Group", string(groupJSON))
+	req.Header.Set("X-MaaS-Tenant", c.tenant)
+	resp, err := c.doExactKeyRequest(req)
+	if err != nil {
+		return false, fmt.Errorf("maas-api key lookup failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("maas-api key lookup status %d; key revocation remains unconfirmed", resp.StatusCode)
+	}
+	const maxMetadataBytes = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes+1))
+	var key APIKeyResponse
+	if err != nil || len(body) > maxMetadataBytes || json.Unmarshal(body, &key) != nil {
+		return false, fmt.Errorf("invalid maas-api key metadata; key revocation remains unconfirmed")
+	}
+	return key.ID == keyID && key.Username == username && key.Tenant == c.tenant && key.Status == "revoked", nil
+}
+
+// doExactKeyRequest keeps the response bound to the requested key endpoint.
+func (c *Client) doExactKeyRequest(req *http.Request) (*http.Response, error) {
+	client := *c.client
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return client.Do(req)
 }
 
 func (c *Client) SearchAPIKeys(ctx context.Context, username string, groups []string) (*SearchResult, error) {
@@ -429,7 +473,7 @@ func (c *Client) RevokeAPIKey(ctx context.Context, keyID string, groups []string
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	resp, err := c.client.Do(req)
+	resp, err := c.doExactKeyRequest(req)
 	if err != nil {
 		return fmt.Errorf("maas-api request failed: %w", err)
 	}

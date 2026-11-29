@@ -108,6 +108,14 @@ func TestPartnerUserAPIEndToEnd(t *testing.T) {
 				}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data, "has_more": false})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/api-keys/"):
+			id := strings.TrimPrefix(r.URL.Path, "/v1/api-keys/")
+			k, ok := maasKeys[id]
+			if !ok || k.owner != caller {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": id, "username": k.owner, "tenant": "tenant", "status": k.status})
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/api-keys/"):
 			id := strings.TrimPrefix(r.URL.Path, "/v1/api-keys/")
 			k, ok := maasKeys[id]
@@ -116,7 +124,7 @@ func TestPartnerUserAPIEndToEnd(t *testing.T) {
 				return
 			}
 			if failRevoke {
-				w.WriteHeader(http.StatusBadGateway)
+				w.WriteHeader(http.StatusNotFound)
 				return
 			}
 			k.status = "revoked"
@@ -286,13 +294,15 @@ func TestPartnerUserAPIEndToEnd(t *testing.T) {
 		t.Fatalf("gateway login must resolve UUID policy: %#v err %v", decision, err)
 	}
 
-	// Deactivate while MaaS revocation fails: user must be inactive and the
-	// call reported as pending, then a retry completes it.
+	// A MaaS 404 with active-key metadata must keep deactivation pending.
 	if code, _ := do(http.MethodDelete, "/api/v1/users/"+alice, nil); code != http.StatusBadGateway {
 		t.Fatalf("delete with MaaS failure = %d, want 502", code)
 	}
 	if code, out := do(http.MethodGet, "/api/v1/users/"+alice, nil); code != http.StatusOK || out["active"] != false || out["key_revocation_pending"] != true {
 		t.Fatalf("user after failed revoke = %d %v", code, out)
+	}
+	if statusOf("key-1") != "active" {
+		t.Fatalf("MaaS state after unconfirmed revoke: key-1=%s", statusOf("key-1"))
 	}
 	if code, _ := do(http.MethodPost, "/api/v1/users/"+alice+"/keys", map[string]any{"name": "again"}); code != http.StatusConflict {
 		t.Fatalf("mint for inactive = %d, want 409", code)

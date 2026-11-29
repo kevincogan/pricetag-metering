@@ -121,6 +121,60 @@ func TestClientErrorsAndLogsDoNotLeakResponseBody(t *testing.T) {
 	}
 }
 
+func TestIsUserAPIKeyRevokedRequiresCompleteScopedMetadata(t *testing.T) {
+	const metadata = `{"id":"key-1","username":"alice","tenant":"test-tenant","status":"revoked"}`
+	const diagnosticMarker = "fixture-response-marker"
+	for _, tc := range []struct {
+		name, tenant, body       string
+		wantRequest, wantRevoked bool
+	}{
+		{"confirmed", "test-tenant", metadata, true, true},
+		{"missing configured tenant", "", metadata, false, false},
+		{"malformed suffix", "test-tenant", metadata + diagnosticMarker, true, false},
+		{"oversized body", "test-tenant", metadata + strings.Repeat(" ", 64<<10), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requested := false
+			client := NewClient("http://fixture.invalid", tc.tenant)
+			client.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				requested = true
+				if req.Method != http.MethodGet || req.URL.Path != "/v1/api-keys/key-1" ||
+					req.Header.Get("X-MaaS-Username") != "alice" || req.Header.Get("X-MaaS-Tenant") != tc.tenant {
+					t.Fatal("revocation confirmation did not use the expected key or scope")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}
+			revoked, err := client.IsUserAPIKeyRevoked(t.Context(), "key-1", "alice", "team-a")
+			if requested != tc.wantRequest || revoked != tc.wantRevoked || (err == nil) != tc.wantRevoked {
+				t.Errorf("requested=%v revoked=%v error=%t; want requested=%v revoked=%v",
+					requested, revoked, err != nil, tc.wantRequest, tc.wantRevoked)
+			}
+			if err != nil && strings.Contains(err.Error(), diagnosticMarker) {
+				t.Error("verification error exposed upstream response content")
+			}
+		})
+	}
+}
+
+func TestRevokeAPIKeyRejectsRedirectWhenClientFollowsRedirects(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/v1/api-keys/key-1" {
+			w.Header().Set("Location", "/login")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		t.Error("admin exact-key revoke followed a redirect")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "test-tenant")
+	err := client.RevokeAPIKey(t.Context(), "key-1", []string{"team-a"})
+	if err == nil || !strings.Contains(err.Error(), "status 302") {
+		t.Fatalf("expected redirect rejection, got %v", err)
+	}
+}
+
 func TestRevokeAPIKeyAcceptsOnly2xx(t *testing.T) {
 	for _, tc := range []struct {
 		status  int
